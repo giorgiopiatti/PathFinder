@@ -1,7 +1,14 @@
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from .api import AnthropicAPI, AzureOpenAIAPI, MistralAPI, OpenAIAPI, OpenRouter
+from .api import (
+    AnthropicAPI,
+    AzureOpenAIAPI,
+    DeepSeekAPI,
+    MistralAPI,
+    OpenAIAPI,
+    OpenRouter,
+)
 from .chat import (
     ChatML,
     Cohere,
@@ -19,6 +26,8 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    if "deepseek" in name.lower():
+        return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
         return AzureOpenAIAPI(name, seed)
     if "gpt" in name.lower():

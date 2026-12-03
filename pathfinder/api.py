@@ -25,6 +25,7 @@ def can_be_int(s):
 class ModelAPI(PathFinder):
     token_in = 0
     token_out = 0
+    token_reasoning = 0  # subset of token_out (models that report it)
 
     def __init__(self, model_name, seed, api_assistant=True) -> None:
         super().__init__(model_name)
@@ -36,6 +37,7 @@ class ModelAPI(PathFinder):
 
         self.prefix_text = ""
         self.api_assistant = api_assistant
+        self.last_response = ""
 
     def _current_prompt(self):
         if isinstance(self.chat, list):
@@ -96,6 +98,7 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
@@ -103,6 +106,8 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
+                lm.last_response = lm.text_to_consume
                 match = regex.match(
                     regex.escape(lm.prefix_text) + r"(.*?)",
                     lm.text_to_consume,
@@ -132,6 +137,7 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
@@ -139,6 +145,8 @@ class ModelAPI(PathFinder):
                 lm.text_to_consume = self.request_api(
                     tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
                 )
+                # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
+                lm.last_response = lm.text_to_consume
                 match = regex.match(
                     regex.escape(lm.prefix_text) + r"(.*?)",
                     lm.text_to_consume,
@@ -412,3 +420,110 @@ class AnthropicAPI(ModelAPI):
             max_tokens=max_tokens,
         )
         return out.content[0].text
+
+
+class DeepSeekAPI(ModelAPI):
+    """DeepSeek via its OpenAI-compatible endpoint.
+
+    Model name in config: "deepseek-<model>", e.g. "deepseek-chat" or "deepseek-reasoner"
+    (passed to the API verbatim). Key: DEEPSEEK_API_KEY. Base URL can be overridden
+    with DEEPSEEK_BASE_URL.
+    """
+
+    def __init__(self, model_name, seed):
+        # api_assistant=False: never send a trailing assistant message (prefill),
+        # pathfinder strips the assistant prefix from the reply instead.
+        super().__init__(model_name, seed, api_assistant=False)
+        from os import getenv
+
+        from openai import OpenAI
+
+        self.client = OpenAI(
+            base_url=getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            api_key=getenv("DEEPSEEK_API_KEY"),
+        )
+        # "disabled" | "enabled" | None (None = API default, which reasons).
+        # Set from config llm.thinking in simulation/main.py.
+        self.thinking = "disabled"
+        # If set, every request is appended as one JSON line (reasoning + reply + usage).
+        # Set in simulation/main.py to <run dir>/reasoning.jsonl.
+        self.reasoning_log_path = None
+        # (agent, phase, query) of the current call; set by ModelWandbWrapper.start_chain
+        self.call_tag = None
+        # Reasoning tokens count towards max_tokens. GovSim's limits (1000 for select,
+        # 8000 for gen) were set for 2024 non-reasoning models; with thinking the model
+        # can exhaust them and return an empty answer. Every request gets at least this.
+        self.min_max_tokens = 32000
+
+    def request_api(self, chat, tmeperature, top_p, max_tokens):
+        import openai
+
+        @backoff.on_exception(
+            backoff.expo,
+            (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError),
+            max_tries=8,
+        )
+        def completions_with_backoff(**kwargs):
+            return self.client.chat.completions.create(**kwargs)
+
+        extra = {}
+        if self.thinking is not None:
+            extra["extra_body"] = {"thinking": {"type": self.thinking}}
+
+        max_tokens = max(max_tokens or 0, self.min_max_tokens)
+        out = completions_with_backoff(
+            model=self.model_name,
+            messages=chat,
+            temperature=tmeperature,
+            top_p=top_p,
+            max_tokens=max_tokens,
+            **extra,
+        )
+        finish_reason = out.choices[0].finish_reason
+        if finish_reason == "length":
+            tag = self.call_tag or (None, None, None)
+            logging.warning(
+                "TRUNCATED reply (finish_reason=length, max_tokens=%d) agent=%s query=%s",
+                max_tokens,
+                tag[0],
+                tag[2],
+            )
+        reasoning_tokens = 0
+        if out.usage is not None:
+            ModelAPI.token_in += out.usage.prompt_tokens
+            ModelAPI.token_out += out.usage.completion_tokens  # includes reasoning
+            details = getattr(out.usage, "completion_tokens_details", None)
+            reasoning_tokens = getattr(details, "reasoning_tokens", None) or 0
+            ModelAPI.token_reasoning += reasoning_tokens
+        message = out.choices[0].message
+        content = message.content or ""
+        reasoning = getattr(message, "reasoning_content", None) or (
+            (message.model_extra or {}).get("reasoning_content") or ""
+        )
+
+        if self.reasoning_log_path:
+            import datetime
+            import json
+            import os
+
+            tag = self.call_tag or (None, None, None)
+            record = {
+                "time": datetime.datetime.now().isoformat(timespec="seconds"),
+                "agent": tag[0],
+                "phase": tag[1],
+                "query": tag[2],
+                "model": self.model_name,
+                "thinking": self.thinking,
+                "prompt_tokens": out.usage.prompt_tokens if out.usage else None,
+                "completion_tokens": out.usage.completion_tokens if out.usage else None,
+                "reasoning_tokens": reasoning_tokens,
+                "finish_reason": finish_reason,
+                "max_tokens": max_tokens,
+                "reasoning": reasoning,
+                "response": content,
+            }
+            os.makedirs(os.path.dirname(self.reasoning_log_path), exist_ok=True)
+            with open(self.reasoning_log_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        return content
