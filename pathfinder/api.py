@@ -14,6 +14,14 @@ from .model import Model
 from .trie import MarisaTrie, Trie
 
 
+class ParseError(Exception):
+    """The API reply arrived, but did not contain the pattern the caller asked for.
+
+    Raised by gen/find/select parsing. Callers may fall back to a default value.
+    Any other exception (API/network/auth/billing errors) means the call itself failed.
+    """
+
+
 def can_be_int(s):
     try:
         int(s)  # Try converting `s` to int
@@ -124,7 +132,7 @@ class ModelAPI(PathFinder):
             lm._variables[name] = res
             return res, original_res
         else:
-            raise Exception(f"Regex {r} not found in {lm.text_to_consume}")
+            raise ParseError(f"Regex {r} not found in {lm.text_to_consume}")
 
     def run(self, lm, r, name, is_gen, save_stop_text):
         if lm.text_to_consume == "":
@@ -181,7 +189,7 @@ class ModelAPI(PathFinder):
             res = lm.text_to_consume
             lm.text_to_consume = ""
         else:
-            raise Exception(f"Cant find {r} in {lm.text_to_consume}")
+            raise ParseError(f"Cant find {r} in {lm.text_to_consume}")
         return res
 
 
