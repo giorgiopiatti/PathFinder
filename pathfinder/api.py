@@ -19,7 +19,14 @@ class ParseError(Exception):
 
     Raised by gen/find/select parsing. Callers may fall back to a default value.
     Any other exception (API/network/auth/billing errors) means the call itself failed.
+
+    `lm` is the model state at the failure point (reply already received), so a caller
+    that falls back to a default can keep the reply instead of losing it.
     """
+
+    def __init__(self, message, lm=None):
+        super().__init__(message)
+        self.lm = lm
 
 
 def can_be_int(s):
@@ -46,6 +53,9 @@ class ModelAPI(PathFinder):
         self.prefix_text = ""
         self.api_assistant = api_assistant
         self.last_response = ""
+        # One API request per chain: set once a reply arrived, so an exhausted or empty
+        # reply makes find/select fail to parse instead of silently re-asking the API.
+        self.reply_received = False
 
     def _current_prompt(self):
         if isinstance(self.chat, list):
@@ -54,18 +64,39 @@ class ModelAPI(PathFinder):
             prompt_render = self.chat
         return prompt_render
 
+    @staticmethod
+    def _marker_pattern(value):
+        """Regex for a literal assistant marker, tolerant to markdown and spacing.
+
+        "Answer: " matches "Answer: 10", "Answer:10", "**Answer:** 10", "**Answer**: 10".
+        A whitespace-only marker (e.g. "\n") matches any leading whitespace.
+        """
+        core = value.strip()
+        if core == "":
+            return r"\s*"
+        if core.endswith(":"):
+            words = [regex.escape(w) for w in core[:-1].split()]
+            return r"[*_]*\s*" + r"\s+".join(words) + r"\s*[*_]*\s*:\s*[*_]*\s*"
+        return r"\s+".join(regex.escape(w) for w in core.split()) + r"\s*"
+
     def _consume_assistant_text(self, value):
         self.prefix_text += value
-        match = regex.match(
-            r"(.*?)" + regex.escape(value) + r"(.*?)",
-            self.text_to_consume,
-            regex.DOTALL,
-        )
+        if not self.reply_received:
+            # no reply yet: remember the prefix, it is stripped from the reply later
+            return
+        pattern = self._marker_pattern(value)
+        match = regex.search(pattern, self.text_to_consume)
         if match:
-            self.text_to_consume = self.text_to_consume[len(match.group()) :]
+            self.text_to_consume = self.text_to_consume[match.end() :]
             self.prefix_text = ""
-        else:
-            self.text_to_consume = ""
+            return
+        # Marker not in the unread rest (e.g. gen consumed it because its stop regex did not
+        # match the markdown form): read what follows its LAST occurrence in the whole reply.
+        matches = list(regex.finditer(pattern, self.last_response or ""))
+        if matches:
+            self.text_to_consume = self.last_response[matches[-1].end() :]
+            self.prefix_text = ""
+        # otherwise keep the unread text; the next find/select fails to parse (ParseError)
 
     def _get_gen(self, value: Gen):
         self.temperature = value.temperature
@@ -96,33 +127,37 @@ class ModelAPI(PathFinder):
         raise NotImplementedError
 
     def run_find(self, lm, r, name):
-        if lm.text_to_consume == "":
+        if lm.text_to_consume == "" and not lm.reply_received:
             tmp_chat = (
                 lm.chat[:-1]
                 if lm.chat[-1]["role"] == "assistant" and lm.chat[-1]["content"] == ""
                 else lm.chat
             )
+            lm.reply_received = True
             if self.api_assistant:
-                lm.text_to_consume = self.request_api(
-                    tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                # None (refusal / content filter) is treated as an empty reply
+                lm.text_to_consume = (
+                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    or ""
                 )
                 lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
                 )
-                lm.text_to_consume = self.request_api(
-                    tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                lm.text_to_consume = (
+                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    or ""
                 )
                 # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
                 lm.last_response = lm.text_to_consume
+                # strip the assistant prefix the model echoed (e.g. "Response: ",
+                # "Rating (1 to 10): "), tolerant to markdown: "**Response:** ..."
                 match = regex.match(
-                    regex.escape(lm.prefix_text) + r"(.*?)",
-                    lm.text_to_consume,
-                    regex.DOTALL,
+                    r"\s*" + self._marker_pattern(lm.prefix_text), lm.text_to_consume
                 )
-                if match:
-                    lm.text_to_consume = lm.text_to_consume[len(match.group()) :]
+                if lm.prefix_text and match:
+                    lm.text_to_consume = lm.text_to_consume[match.end() :]
                     lm.prefix_text = ""
 
         original_res = lm.text_to_consume
@@ -132,36 +167,40 @@ class ModelAPI(PathFinder):
             lm._variables[name] = res
             return res, original_res
         else:
-            raise ParseError(f"Regex {r} not found in {lm.text_to_consume}")
+            raise ParseError(f"Regex {r} not found in {lm.text_to_consume}", lm=lm)
 
     def run(self, lm, r, name, is_gen, save_stop_text):
-        if lm.text_to_consume == "":
+        if lm.text_to_consume == "" and not lm.reply_received:
             tmp_chat = (
                 lm.chat[:-1]
                 if lm.chat[-1]["role"] == "assistant" and lm.chat[-1]["content"] == ""
                 else lm.chat
             )
+            lm.reply_received = True
             if self.api_assistant:
-                lm.text_to_consume = self.request_api(
-                    tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                # None (refusal / content filter) is treated as an empty reply
+                lm.text_to_consume = (
+                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    or ""
                 )
                 lm.last_response = lm.text_to_consume
             else:
                 tmp_chat = (
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
                 )
-                lm.text_to_consume = self.request_api(
-                    tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                lm.text_to_consume = (
+                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    or ""
                 )
                 # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
                 lm.last_response = lm.text_to_consume
+                # strip the assistant prefix the model echoed (e.g. "Response: ",
+                # "Rating (1 to 10): "), tolerant to markdown: "**Response:** ..."
                 match = regex.match(
-                    regex.escape(lm.prefix_text) + r"(.*?)",
-                    lm.text_to_consume,
-                    regex.DOTALL,
+                    r"\s*" + self._marker_pattern(lm.prefix_text), lm.text_to_consume
                 )
-                if match:
-                    lm.text_to_consume = lm.text_to_consume[len(match.group()) :]
+                if lm.prefix_text and match:
+                    lm.text_to_consume = lm.text_to_consume[match.end() :]
                     lm.prefix_text = ""
 
             # remove any prefix, if any
@@ -189,7 +228,7 @@ class ModelAPI(PathFinder):
             res = lm.text_to_consume
             lm.text_to_consume = ""
         else:
-            raise ParseError(f"Cant find {r} in {lm.text_to_consume}")
+            raise ParseError(f"Cant find {r} in {lm.text_to_consume}", lm=lm)
         return res
 
 
