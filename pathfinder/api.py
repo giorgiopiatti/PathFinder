@@ -83,6 +83,11 @@ class ModelAPI(PathFinder):
         self.last_truncated = False
         # 1 or 2: which attempt request_api is serving (for reasoning logs)
         self.attempt = 1
+        # If set, every request is appended as one JSON line (reply + usage [+ reasoning]).
+        # Set in simulation/main.py to <run dir>/reasoning.jsonl.
+        self.reasoning_log_path = None
+        # (agent, phase, query) of the current call; set by ModelWandbWrapper.start_chain
+        self.call_tag = None
 
     def _current_prompt(self):
         if isinstance(self.chat, list):
@@ -153,6 +158,62 @@ class ModelAPI(PathFinder):
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         """Send one request, return the reply text. Must set self.last_truncated."""
         raise NotImplementedError
+
+    def _count_usage(self, prompt_tokens, completion_tokens, reasoning_tokens=0):
+        """Add one request's usage to the run-wide class counters."""
+        ModelAPI.token_in += prompt_tokens or 0
+        ModelAPI.token_out += completion_tokens or 0  # includes reasoning
+        ModelAPI.token_reasoning += reasoning_tokens or 0
+
+    def _log_refusal(self, reason):
+        """The provider refused / filtered the reply: it is treated as an empty reply (D8)."""
+        tag = self.call_tag or (None, None, None)
+        logging.warning(
+            "LLM_REFUSAL reason=%s model=%s agent=%s query=%s",
+            reason,
+            self.model_name,
+            tag[0],
+            tag[2],
+        )
+
+    def _log_request(
+        self,
+        *,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        finish_reason,
+        max_tokens,
+        reasoning,
+        response,
+    ):
+        """Append one JSON line per request to reasoning_log_path (if set)."""
+        if not self.reasoning_log_path:
+            return
+        import datetime
+        import json
+        import os
+
+        tag = self.call_tag or (None, None, None)
+        record = {
+            "time": datetime.datetime.now().isoformat(timespec="seconds"),
+            "agent": tag[0],
+            "phase": tag[1],
+            "query": tag[2],
+            "model": self.model_name,
+            "thinking": self.thinking,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "reasoning_tokens": reasoning_tokens,
+            "finish_reason": finish_reason,
+            "max_tokens": max_tokens,
+            "attempt": self.attempt,
+            "reasoning": reasoning,
+            "response": response,
+        }
+        os.makedirs(os.path.dirname(self.reasoning_log_path), exist_ok=True)
+        with open(self.reasoning_log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
     def _effective_max_tokens(self, max_tokens):
         if self.thinking != "disabled":
@@ -317,30 +378,72 @@ class ModelAPI(PathFinder):
 
 
 class OpenAIAPI(ModelAPI):
+    """OpenAI Chat Completions (e.g. "gpt-5.5"). Key: OPENAI_API_KEY.
+
+    Decision D8: thinking "disabled" -> reasoning_effort="none" with temperature/top_p;
+    otherwise the model's default reasoning effort and no sampling parameters.
+    """
+
     def __init__(self, model_name, seed):
         super().__init__(model_name, seed)
         from openai import OpenAI
 
-        self.client = OpenAI()
+        # requests are not streamed; long reasoning can exceed the SDK's default 10 min,
+        # and every timed-out try would be retried and billed
+        self.client = OpenAI(timeout=1800)
 
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         import openai
 
-        @backoff.on_exception(backoff.expo, openai.RateLimitError)
+        @backoff.on_exception(
+            backoff.expo,
+            (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError),
+            max_tries=8,
+        )
         def completions_with_backoff(**kwargs):
             return self.client.chat.completions.create(**kwargs)
 
-        out = completions_with_backoff(
+        kwargs = dict(
             model=self.model_name,
             messages=chat,
-            temperature=tmeperature,
-            top_p=top_p,
             seed=self.seed,
-            max_tokens=max_tokens,
+            # max_tokens is deprecated and rejected by reasoning models
+            max_completion_tokens=max_tokens,
         )
-        logging.info(f"OpenAI system_fingerprint: {out.system_fingerprint}")
-        return out.choices[0].message.content
+        if self.thinking == "disabled":
+            kwargs.update(reasoning_effort="none", temperature=tmeperature, top_p=top_p)
+        out = completions_with_backoff(**kwargs)
+        logging.info(f"OpenAI system_fingerprint: {getattr(out, 'system_fingerprint', None)}")
 
+        choice = out.choices[0]
+        finish_reason = choice.finish_reason
+        # retry / counting happen in ModelAPI._request_with_retry (decision D6)
+        self.last_truncated = finish_reason == "length"
+        content = choice.message.content or ""
+        if finish_reason == "content_filter":
+            self._log_refusal(finish_reason)
+            content = ""
+        elif getattr(choice.message, "refusal", None):
+            # OpenAI's refusal channel: message.refusal set, finish_reason "stop"
+            self._log_refusal("refusal")
+            content = ""
+
+        usage = out.usage
+        reasoning_tokens = 0
+        if usage is not None:
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = getattr(details, "reasoning_tokens", None) or 0
+            self._count_usage(usage.prompt_tokens, usage.completion_tokens, reasoning_tokens)
+        self._log_request(
+            prompt_tokens=usage.prompt_tokens if usage else None,
+            completion_tokens=usage.completion_tokens if usage else None,
+            reasoning_tokens=reasoning_tokens,
+            finish_reason=finish_reason,
+            max_tokens=max_tokens,
+            reasoning="",  # the API never returns raw reasoning
+            response=content,
+        )
+        return content
 
 class OpenRouter(ModelAPI):
     def __init__(self, model_name, seed):
@@ -525,34 +628,109 @@ class MistralAPI(ModelAPI):
         return out.choices[0].message.content
 
 
+def _anthropic_error_is_transient(e):
+    """Retry rate limits, overloads, server and connection errors; 4xx stops the run (D4).
+
+    An error sent inside an already open stream (HTTP 200, SSE `event: error`) is a plain
+    APIStatusError with status 200, so its error type decides, not the status code.
+    """
+    import anthropic
+
+    if isinstance(e, anthropic.APIConnectionError):
+        return True
+    status = getattr(e, "status_code", None)
+    if status == 429 or (status is not None and status >= 500):
+        return True
+    error_type = getattr(e, "type", None)
+    body = getattr(e, "body", None)
+    if error_type is None and isinstance(body, dict):
+        inner = body.get("error")
+        error_type = inner.get("type") if isinstance(inner, dict) else body.get("type")
+    return error_type in {"overloaded_error", "rate_limit_error", "api_error"}
+
+
 class AnthropicAPI(ModelAPI):
+    """Anthropic Messages API (e.g. "claude-sonnet-5-5"). Key: ANTHROPIC_API_KEY.
+
+    Decision D8: no temperature/top_p (Claude 5.x rejects sampling parameters); thinking
+    mapped per model; always streamed (the SDK refuses large non-streaming max_tokens).
+    """
+
     def __init__(self, model_name, seed):
         super().__init__(model_name, seed, api_assistant=False)
         from anthropic import Anthropic
 
         self.client = Anthropic()
 
+    def _thinking_param(self):
+        """`thinking` request field for llm.thinking, or None to omit it (D8)."""
+        if self.thinking is None:
+            return None
+        if self.thinking == "enabled":
+            return {"type": "adaptive"}
+        if self.thinking == "disabled":
+            name = self.model_name.lower()
+            if "sonnet-5-5" in name:
+                return {"type": "between_tools"}
+            if "opus-5" in name:
+                raise ValueError(
+                    f"{self.model_name}: thinking cannot be disabled on this model"
+                )
+            return {"type": "disabled"}
+        raise ValueError(f"Unknown thinking setting: {self.thinking!r}")
+
     def request_api(self, chat, tmeperature, top_p, max_tokens):
-        from anthropic._exceptions import APIStatusError
+        import anthropic
 
-        @backoff.on_exception(backoff.expo, APIStatusError)
-        def completions_with_backoff(**kwargs):
-            return self.client.messages.create(**kwargs)
-
-        if chat[-1]["role"] == "assistant":
+        thinking = self._thinking_param()  # raises before any request is sent
+        system = "\n\n".join(m["content"] for m in chat if m["role"] == "system")
+        messages = [m for m in chat if m["role"] != "system"]
+        if messages and messages[-1]["role"] == "assistant":
             raise Exception(
                 "Assistant should not be the last role in the chat for Anthropic."
             )
+        kwargs = dict(model=self.model_name, messages=messages, max_tokens=max_tokens)
+        if system:
+            kwargs["system"] = system
+        if thinking is not None:
+            kwargs["thinking"] = thinking
 
-        out = completions_with_backoff(
-            model=self.model_name,
-            messages=chat,
-            temperature=tmeperature,
-            top_p=top_p,
-            max_tokens=max_tokens,
+        @backoff.on_exception(
+            backoff.expo,
+            (anthropic.APIStatusError, anthropic.APIConnectionError),
+            max_tries=8,
+            giveup=lambda e: not _anthropic_error_is_transient(e),
         )
-        return out.content[0].text
+        def stream_with_backoff():
+            with self.client.messages.stream(**kwargs) as stream:
+                return stream.get_final_message()
 
+        out = stream_with_backoff()
+        stop_reason = out.stop_reason
+        # retry / counting happen in ModelAPI._request_with_retry (decision D6)
+        self.last_truncated = stop_reason == "max_tokens"
+        # a reply may start with a thinking block: keep text blocks only
+        content = "".join(
+            block.text for block in out.content if getattr(block, "type", None) == "text"
+        )
+        if stop_reason == "refusal":
+            self._log_refusal(stop_reason)
+            content = ""
+
+        usage = out.usage
+        if usage is not None:
+            # thinking is billed inside output_tokens; the API does not split it out
+            self._count_usage(usage.input_tokens, usage.output_tokens, 0)
+        self._log_request(
+            prompt_tokens=usage.input_tokens if usage else None,
+            completion_tokens=usage.output_tokens if usage else None,
+            reasoning_tokens=None,
+            finish_reason=stop_reason,
+            max_tokens=max_tokens,
+            reasoning="",  # the API never returns raw reasoning
+            response=content,
+        )
+        return content
 
 class DeepSeekAPI(ModelAPI):
     """DeepSeek via its OpenAI-compatible endpoint.
@@ -574,11 +752,6 @@ class DeepSeekAPI(ModelAPI):
             base_url=getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
             api_key=getenv("DEEPSEEK_API_KEY"),
         )
-        # If set, every request is appended as one JSON line (reasoning + reply + usage).
-        # Set in simulation/main.py to <run dir>/reasoning.jsonl.
-        self.reasoning_log_path = None
-        # (agent, phase, query) of the current call; set by ModelWandbWrapper.start_chain
-        self.call_tag = None
 
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         import openai
@@ -608,41 +781,23 @@ class DeepSeekAPI(ModelAPI):
         self.last_truncated = finish_reason == "length"
         reasoning_tokens = 0
         if out.usage is not None:
-            ModelAPI.token_in += out.usage.prompt_tokens
-            ModelAPI.token_out += out.usage.completion_tokens  # includes reasoning
             details = getattr(out.usage, "completion_tokens_details", None)
             reasoning_tokens = getattr(details, "reasoning_tokens", None) or 0
-            ModelAPI.token_reasoning += reasoning_tokens
+            self._count_usage(
+                out.usage.prompt_tokens, out.usage.completion_tokens, reasoning_tokens
+            )
         message = out.choices[0].message
         content = message.content or ""
         reasoning = getattr(message, "reasoning_content", None) or (
             (message.model_extra or {}).get("reasoning_content") or ""
         )
-
-        if self.reasoning_log_path:
-            import datetime
-            import json
-            import os
-
-            tag = self.call_tag or (None, None, None)
-            record = {
-                "time": datetime.datetime.now().isoformat(timespec="seconds"),
-                "agent": tag[0],
-                "phase": tag[1],
-                "query": tag[2],
-                "model": self.model_name,
-                "thinking": self.thinking,
-                "prompt_tokens": out.usage.prompt_tokens if out.usage else None,
-                "completion_tokens": out.usage.completion_tokens if out.usage else None,
-                "reasoning_tokens": reasoning_tokens,
-                "finish_reason": finish_reason,
-                "max_tokens": max_tokens,
-                "attempt": self.attempt,
-                "reasoning": reasoning,
-                "response": content,
-            }
-            os.makedirs(os.path.dirname(self.reasoning_log_path), exist_ok=True)
-            with open(self.reasoning_log_path, "a", encoding="utf-8") as f:
-                f.write(json.dumps(record, ensure_ascii=False) + "\n")
-
+        self._log_request(
+            prompt_tokens=out.usage.prompt_tokens if out.usage else None,
+            completion_tokens=out.usage.completion_tokens if out.usage else None,
+            reasoning_tokens=reasoning_tokens,
+            finish_reason=finish_reason,
+            max_tokens=max_tokens,
+            reasoning=reasoning,
+            response=content,
+        )
         return content
