@@ -147,13 +147,19 @@ class ModelAPI(PathFinder):
         return self.run_find(self, value.regex, value.name)
 
     def _get_select(self, value: Select):
+        # D10: only an allowed option counts, as a whole number / whole word;
+        # longest first so "10" wins over "1"
+        opts = sorted(value.options, key=len, reverse=True)
+        alts = "|".join(regex.escape(o) for o in opts)
         if all(can_be_int(x) for x in value.options):
-            r = r"(\d+)"
+            r = rf"(?<!\d)({alts})(?!\d)"  # "100" is not "10", "15" is not "1"
         else:
-            r = r"("
-            r += r"|".join([regex.escape(o) for o in value.options])
-            r += r")"
-        return self.run(self, r, value.name, False, False)
+            r = rf"(?i)(?<!\w)({alts})(?!\w)"  # "know" is not "no"; "YES" is "yes"
+        res = self.run(self, r, value.name, False, False)
+        if res in value.options:
+            return res
+        # case-insensitive hit: return the option's own spelling ("jack" -> "Jack")
+        return next(o for o in value.options if o.lower() == res.lower())
 
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         """Send one request, return the reply text. Must set self.last_truncated."""
