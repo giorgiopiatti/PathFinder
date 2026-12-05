@@ -13,6 +13,20 @@ from .backend import PathFinder
 from .model import Model
 from .trie import MarisaTrie, Trie
 
+# Decision D6a: with thinking on, reasoning counts toward max_tokens, so every request
+# gets this limit (GovSim's 1000/8000 were set for 2024 non-reasoning models).
+THINKING_MAX_TOKENS = 48000
+# Decision D6: appended to the last user message when the previous reply was cut off.
+# D6b: without truncation pressure the agent is not told the consequence.
+TRUNCATION_RETRY_NOTE_SHORT = (
+    "Your previous answer was cut off because it exceeded the length limit."
+    " Answer more briefly."
+)
+TRUNCATION_RETRY_NOTE = (
+    TRUNCATION_RETRY_NOTE_SHORT
+    + " If this answer is cut off again, it will count as no answer."
+)
+
 
 class ParseError(Exception):
     """The API reply arrived, but did not contain the pattern the caller asked for.
@@ -41,6 +55,9 @@ class ModelAPI(PathFinder):
     token_in = 0
     token_out = 0
     token_reasoning = 0  # subset of token_out (models that report it)
+    # Decision D6: replies cut off by the token limit (whole run, all agents)
+    truncated_retry = 0  # first truncation -> retried once with a note
+    truncated_twice = 0  # retry cut off too -> counted as no answer
 
     def __init__(self, model_name, seed, api_assistant=True) -> None:
         super().__init__(model_name)
@@ -56,6 +73,16 @@ class ModelAPI(PathFinder):
         # One API request per chain: set once a reply arrived, so an exhausted or empty
         # reply makes find/select fail to parse instead of silently re-asking the API.
         self.reply_received = False
+        # "disabled" | "enabled" | None (None = API default, which reasons).
+        # Set from config llm.thinking in simulation/main.py.
+        self.thinking = "disabled"
+        # D6b: state the consequence of a second truncation in the retry note.
+        # Set from config llm.truncation_pressure in simulation/main.py.
+        self.truncation_pressure = True
+        # Set by request_api: did the provider cut the reply at max_tokens?
+        self.last_truncated = False
+        # 1 or 2: which attempt request_api is serving (for reasoning logs)
+        self.attempt = 1
 
     def _current_prompt(self):
         if isinstance(self.chat, list):
@@ -124,7 +151,56 @@ class ModelAPI(PathFinder):
         return self.run(self, r, value.name, False, False)
 
     def request_api(self, chat, tmeperature, top_p, max_tokens):
+        """Send one request, return the reply text. Must set self.last_truncated."""
         raise NotImplementedError
+
+    def _effective_max_tokens(self, max_tokens):
+        if self.thinking != "disabled":
+            return THINKING_MAX_TOKENS
+        return max_tokens
+
+    def _request_with_retry(self, chat, temperature, top_p, max_tokens):
+        """Decision D6: a reply cut off by the token limit is retried once with a note;
+        if the retry is cut off too, the reply counts as empty (no answer)."""
+        max_tokens = self._effective_max_tokens(max_tokens)
+        tag = getattr(self, "call_tag", None) or (None, None, None)
+
+        self.attempt = 1
+        self.last_truncated = False
+        text = self.request_api(chat, temperature, top_p, max_tokens)
+        if not self.last_truncated:
+            return text
+
+        ModelAPI.truncated_retry += 1
+        logging.warning(
+            "TRUNCATED_RETRY max_tokens=%d agent=%s query=%s", max_tokens, tag[0], tag[2]
+        )
+        # copy: the note must not stay in the agent's chat history
+        note = (
+            TRUNCATION_RETRY_NOTE
+            if self.truncation_pressure
+            else TRUNCATION_RETRY_NOTE_SHORT
+        )
+        retry_chat = copy.deepcopy(chat)
+        for message in reversed(retry_chat):
+            if message["role"] == "user":
+                message["content"] = message["content"] + "\n\n" + note
+                break
+        self.attempt = 2
+        self.last_truncated = False
+        text = self.request_api(retry_chat, temperature, top_p, max_tokens)
+        self.attempt = 1
+        if not self.last_truncated:
+            return text
+
+        ModelAPI.truncated_twice += 1
+        logging.warning(
+            "TRUNCATED_TWICE max_tokens=%d agent=%s query=%s (counts as no answer)",
+            max_tokens,
+            tag[0],
+            tag[2],
+        )
+        return ""
 
     def run_find(self, lm, r, name):
         if lm.text_to_consume == "" and not lm.reply_received:
@@ -137,7 +213,9 @@ class ModelAPI(PathFinder):
             if self.api_assistant:
                 # None (refusal / content filter) is treated as an empty reply
                 lm.text_to_consume = (
-                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    self._request_with_retry(
+                        tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                    )
                     or ""
                 )
                 lm.last_response = lm.text_to_consume
@@ -146,7 +224,9 @@ class ModelAPI(PathFinder):
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
                 )
                 lm.text_to_consume = (
-                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    self._request_with_retry(
+                        tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                    )
                     or ""
                 )
                 # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
@@ -180,7 +260,9 @@ class ModelAPI(PathFinder):
             if self.api_assistant:
                 # None (refusal / content filter) is treated as an empty reply
                 lm.text_to_consume = (
-                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    self._request_with_retry(
+                        tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                    )
                     or ""
                 )
                 lm.last_response = lm.text_to_consume
@@ -189,7 +271,9 @@ class ModelAPI(PathFinder):
                     tmp_chat[:-1] if tmp_chat[-1]["role"] == "assistant" else tmp_chat
                 )
                 lm.text_to_consume = (
-                    self.request_api(tmp_chat, lm.temperature, lm.top_p, lm.max_tokens)
+                    self._request_with_retry(
+                        tmp_chat, lm.temperature, lm.top_p, lm.max_tokens
+                    )
                     or ""
                 )
                 # full raw reply, kept so callers can re-parse it (e.g. last "Answer:")
@@ -286,6 +370,7 @@ class OpenRouter(ModelAPI):
             max_tokens=max_tokens,
         )
         logging.info(f"OpenAI system_fingerprint: {out.system_fingerprint}")
+        self.last_truncated = out.choices[0].finish_reason == "length"
         return out.choices[0].message.content
 
 
@@ -489,18 +574,11 @@ class DeepSeekAPI(ModelAPI):
             base_url=getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
             api_key=getenv("DEEPSEEK_API_KEY"),
         )
-        # "disabled" | "enabled" | None (None = API default, which reasons).
-        # Set from config llm.thinking in simulation/main.py.
-        self.thinking = "disabled"
         # If set, every request is appended as one JSON line (reasoning + reply + usage).
         # Set in simulation/main.py to <run dir>/reasoning.jsonl.
         self.reasoning_log_path = None
         # (agent, phase, query) of the current call; set by ModelWandbWrapper.start_chain
         self.call_tag = None
-        # Reasoning tokens count towards max_tokens. GovSim's limits (1000 for select,
-        # 8000 for gen) were set for 2024 non-reasoning models; with thinking the model
-        # can exhaust them and return an empty answer. Every request gets at least this.
-        self.min_max_tokens = 32000
 
     def request_api(self, chat, tmeperature, top_p, max_tokens):
         import openai
@@ -517,7 +595,6 @@ class DeepSeekAPI(ModelAPI):
         if self.thinking is not None:
             extra["extra_body"] = {"thinking": {"type": self.thinking}}
 
-        max_tokens = max(max_tokens or 0, self.min_max_tokens)
         out = completions_with_backoff(
             model=self.model_name,
             messages=chat,
@@ -527,14 +604,8 @@ class DeepSeekAPI(ModelAPI):
             **extra,
         )
         finish_reason = out.choices[0].finish_reason
-        if finish_reason == "length":
-            tag = self.call_tag or (None, None, None)
-            logging.warning(
-                "TRUNCATED reply (finish_reason=length, max_tokens=%d) agent=%s query=%s",
-                max_tokens,
-                tag[0],
-                tag[2],
-            )
+        # retry / counting happen in ModelAPI._request_with_retry (decision D6)
+        self.last_truncated = finish_reason == "length"
         reasoning_tokens = 0
         if out.usage is not None:
             ModelAPI.token_in += out.usage.prompt_tokens
@@ -566,6 +637,7 @@ class DeepSeekAPI(ModelAPI):
                 "reasoning_tokens": reasoning_tokens,
                 "finish_reason": finish_reason,
                 "max_tokens": max_tokens,
+                "attempt": self.attempt,
                 "reasoning": reasoning,
                 "response": content,
             }

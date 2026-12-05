@@ -26,6 +26,9 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    # OpenRouter first: its model names contain "gpt", "deepseek", "claude", ...
+    if name.lower().startswith("openrouter-"):
+        return OpenRouter(name[len("openrouter-") :], seed)
     if "deepseek" in name.lower():
         return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
@@ -36,9 +39,6 @@ def get_api_model(name, seed):
         return MistralAPI(name, seed)
     elif "claude" in name.lower():
         return AnthropicAPI(name, seed)
-    elif "openrouter" in name.lower():
-        name = name.replace("openrouter-", "")
-        return OpenRouter(name, seed)
     else:
         raise ValueError(f"Unknown model name {name}")
 
