@@ -6,6 +6,7 @@ from .api import (
     AzureOpenAIAPI,
     DeepSeekAPI,
     MistralAPI,
+    OllamaAPI,
     OpenAIAPI,
     OpenRouter,
 )
@@ -26,6 +27,9 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    # Checked first: local tags can contain "gpt", "mistral", "deepseek"...
+    if name.lower().startswith("ollama-"):
+        return OllamaAPI(name[len("ollama-") :], seed)
     if "deepseek" in name.lower():
         return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
