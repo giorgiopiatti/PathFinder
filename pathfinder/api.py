@@ -384,10 +384,13 @@ class ModelAPI(PathFinder):
 
 
 class OpenAIAPI(ModelAPI):
-    """OpenAI Chat Completions (e.g. "gpt-5.5"). Key: OPENAI_API_KEY.
+    """OpenAI Responses API (e.g. "gpt-6-astra", "gpt-5.5"). Key: OPENAI_API_KEY.
 
-    Decision D8: thinking "disabled" -> reasoning_effort="none" with temperature/top_p;
+    Decision D8: thinking "disabled" -> reasoning effort "none" with temperature/top_p;
     otherwise the model's default reasoning effort and no sampling parameters.
+    2026-12-17 (Mateusz): with thinking on, ask for reasoning summaries
+    (reasoning.summary="auto"); the summary text is logged as `reasoning`. Raw reasoning
+    is never returned. The Responses API takes no `seed`.
     """
 
     def __init__(self, model_name, seed):
@@ -406,47 +409,68 @@ class OpenAIAPI(ModelAPI):
             (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError),
             max_tries=8,
         )
-        def completions_with_backoff(**kwargs):
-            return self.client.chat.completions.create(**kwargs)
+        def responses_with_backoff(**kwargs):
+            return self.client.responses.create(**kwargs)
 
         kwargs = dict(
             model=self.model_name,
-            messages=chat,
-            seed=self.seed,
-            # max_tokens is deprecated and rejected by reasoning models
-            max_completion_tokens=max_tokens,
+            input=chat,  # role/content messages, system included
+            max_output_tokens=max_tokens,  # includes reasoning tokens
         )
         if self.thinking == "disabled":
-            kwargs.update(reasoning_effort="none", temperature=tmeperature, top_p=top_p)
-        out = completions_with_backoff(**kwargs)
-        logging.info(f"OpenAI system_fingerprint: {getattr(out, 'system_fingerprint', None)}")
+            kwargs.update(reasoning={"effort": "none"}, temperature=tmeperature, top_p=top_p)
+        else:
+            kwargs["reasoning"] = {"summary": "auto"}
+        out = responses_with_backoff(**kwargs)
 
-        choice = out.choices[0]
-        finish_reason = choice.finish_reason
+        status = getattr(out, "status", None)
+        details = getattr(out, "incomplete_details", None)
+        incomplete_reason = getattr(details, "reason", None) if status == "incomplete" else None
         # retry / counting happen in ModelAPI._request_with_retry (decision D6)
-        self.last_truncated = finish_reason == "length"
-        content = choice.message.content or ""
-        if finish_reason == "content_filter":
+        self.last_truncated = incomplete_reason == "max_output_tokens"
+
+        content, summaries, refused = "", [], False
+        for item in getattr(out, "output", None) or []:
+            item_type = getattr(item, "type", None)
+            if item_type == "reasoning":
+                for part in getattr(item, "summary", None) or []:
+                    text = getattr(part, "text", None)
+                    if text:
+                        summaries.append(text)
+            elif item_type == "message":
+                for part in getattr(item, "content", None) or []:
+                    part_type = getattr(part, "type", None)
+                    if part_type == "output_text":
+                        content += part.text or ""
+                    elif part_type == "refusal":
+                        refused = True
+
+        # finish_reason logged in the same vocabulary as the other wrappers
+        if self.last_truncated:
+            finish_reason = "length"
+        elif incomplete_reason == "content_filter":
+            finish_reason = "content_filter"
+        elif refused:
+            finish_reason = "refusal"
+        else:
+            finish_reason = "stop"
+        if finish_reason in ("content_filter", "refusal"):
             self._log_refusal(finish_reason)
             content = ""
-        elif getattr(choice.message, "refusal", None):
-            # OpenAI's refusal channel: message.refusal set, finish_reason "stop"
-            self._log_refusal("refusal")
-            content = ""
 
-        usage = out.usage
+        usage = getattr(out, "usage", None)
         reasoning_tokens = 0
         if usage is not None:
-            details = getattr(usage, "completion_tokens_details", None)
-            reasoning_tokens = getattr(details, "reasoning_tokens", None) or 0
-            self._count_usage(usage.prompt_tokens, usage.completion_tokens, reasoning_tokens)
+            tok_details = getattr(usage, "output_tokens_details", None)
+            reasoning_tokens = getattr(tok_details, "reasoning_tokens", None) or 0
+            self._count_usage(usage.input_tokens, usage.output_tokens, reasoning_tokens)
         self._log_request(
-            prompt_tokens=usage.prompt_tokens if usage else None,
-            completion_tokens=usage.completion_tokens if usage else None,
+            prompt_tokens=usage.input_tokens if usage else None,
+            completion_tokens=usage.output_tokens if usage else None,
             reasoning_tokens=reasoning_tokens,
             finish_reason=finish_reason,
             max_tokens=max_tokens,
-            reasoning="",  # the API never returns raw reasoning
+            reasoning="\n\n".join(summaries),  # summary only; raw reasoning is hidden
             response=content,
         )
         return content
@@ -660,6 +684,9 @@ class AnthropicAPI(ModelAPI):
 
     Decision D8: no temperature/top_p (Claude 5.x rejects sampling parameters); thinking
     mapped per model; always streamed (the SDK refuses large non-streaming max_tokens).
+    2026-12-17 (Mateusz): with thinking "enabled", ask for thinking summaries
+    (display="summarized"); the summary text is logged as `reasoning`. Raw reasoning is
+    never returned.
     """
 
     def __init__(self, model_name, seed):
@@ -673,7 +700,7 @@ class AnthropicAPI(ModelAPI):
         if self.thinking is None:
             return None
         if self.thinking == "enabled":
-            return {"type": "adaptive"}
+            return {"type": "adaptive", "display": "summarized"}
         if self.thinking == "disabled":
             name = self.model_name.lower()
             if "sonnet-5-5" in name:
@@ -719,6 +746,12 @@ class AnthropicAPI(ModelAPI):
         content = "".join(
             block.text for block in out.content if getattr(block, "type", None) == "text"
         )
+        # thinking blocks carry the summary (display="summarized"); empty when omitted
+        summary = "\n\n".join(
+            getattr(block, "thinking", "") or ""
+            for block in out.content
+            if getattr(block, "type", None) == "thinking"
+        ).strip()
         if stop_reason == "refusal":
             self._log_refusal(stop_reason)
             content = ""
@@ -733,7 +766,7 @@ class AnthropicAPI(ModelAPI):
             reasoning_tokens=None,
             finish_reason=stop_reason,
             max_tokens=max_tokens,
-            reasoning="",  # the API never returns raw reasoning
+            reasoning=summary,  # summary only; raw reasoning is hidden
             response=content,
         )
         return content
