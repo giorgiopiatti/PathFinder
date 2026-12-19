@@ -771,6 +771,11 @@ class AnthropicAPI(ModelAPI):
         )
         return content
 
+
+class EmptyCompletionError(RuntimeError):
+    """The server answered without any completion."""
+
+
 class DeepSeekAPI(ModelAPI):
     """DeepSeek via its OpenAI-compatible endpoint.
 
@@ -797,11 +802,20 @@ class DeepSeekAPI(ModelAPI):
 
         @backoff.on_exception(
             backoff.expo,
-            (openai.RateLimitError, openai.APIConnectionError, openai.InternalServerError),
+            (
+                openai.RateLimitError,
+                openai.APIConnectionError,
+                openai.InternalServerError,
+                EmptyCompletionError,
+            ),
             max_tries=8,
         )
         def completions_with_backoff(**kwargs):
-            return self.client.chat.completions.create(**kwargs)
+            out = self.client.chat.completions.create(**kwargs)
+            if out is None or not out.choices:
+                logging.warning("EMPTY_COMPLETION model=%s", self.model_name)
+                raise EmptyCompletionError(f"{self.model_name}: reply without choices")
+            return out
 
         extra = {}
         if self.thinking is not None:
