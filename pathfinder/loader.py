@@ -2,7 +2,15 @@ import torch
 from accelerate import infer_auto_device_map
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
-from .api import AnthropicAPI, AzureOpenAIAPI, MistralAPI, OpenAIAPI, OpenRouter
+from .api import (
+    AnthropicAPI,
+    AzureOpenAIAPI,
+    DeepSeekAPI,
+    MistralAPI,
+    OllamaAPI,
+    OpenAIAPI,
+    OpenRouter,
+)
 from .chat import (
     ChatML,
     Cohere,
@@ -20,6 +28,14 @@ from .model import Model
 
 
 def get_api_model(name, seed):
+    # OpenRouter first: its model names contain "gpt", "deepseek", "claude", ...
+    if name.lower().startswith("openrouter-"):
+        return OpenRouter(name[len("openrouter-") :], seed)
+    # Checked first: local tags can contain "gpt", "mistral", "deepseek"...
+    if name.lower().startswith("ollama-"):
+        return OllamaAPI(name[len("ollama-") :], seed)
+    if "deepseek" in name.lower():
+        return DeepSeekAPI(name, seed)
     if "z-gpt" in name.lower():
         return AzureOpenAIAPI(name, seed)
     if "gpt" in name.lower():
@@ -28,9 +44,6 @@ def get_api_model(name, seed):
         return MistralAPI(name, seed)
     elif "claude" in name.lower():
         return AnthropicAPI(name, seed)
-    elif "openrouter" in name.lower():
-        name = name.replace("openrouter-", "")
-        return OpenRouter(name, seed)
     else:
         raise ValueError(f"Unknown model name {name}")
 
